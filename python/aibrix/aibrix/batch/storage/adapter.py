@@ -18,8 +18,9 @@ import json
 import math
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Tuple, cast
 
 from aibrix import envs
 from aibrix.batch.job_entity import BatchJob, BatchJobError, BatchJobErrorCode
@@ -56,12 +57,6 @@ UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE = (
 UNREADABLE_FAILED_ERROR_PART_MESSAGE = (
     "Failed to read failed request error part during batch finalization"
 )
-
-
-def _raise_if_error(result: Union[bool, BaseException]) -> bool:
-    if isinstance(result, BaseException):
-        raise result
-    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,47 +259,34 @@ class BatchStorageAdapter:
                 "processing all requests without dedup",
                 job_id=job.job_id,
             )  # type:ignore[call-arg]
-        # Lock up to `prefetch` requests concurrently, then handle them in
-        # line order. A prefetch of 1 locks one request at a time.
+
+        async def resolve(line_no: int) -> Literal["locked", "done", "held"]:
+            if await self._try_lock_request(job, line_no, locking_supported):
+                return "locked"
+            return "done" if await self.is_request_done(job, line_no) else "held"
+
         prefetch = max(1, envs.BATCH_INPUT_LOCK_PREFETCH) if locking_supported else 1
         async for pending in self._iter_input_requests(job, start_index, prefetch):
-            if len(pending) == 1:
-                locks = [
-                    await self._try_lock_request(job, pending[0][0], locking_supported)
-                ]
-            else:
-                locks = await asyncio.gather(
-                    *(
-                        self._try_lock_request(job, line_no, locking_supported)
-                        for line_no, _ in pending
-                    )
-                )
-            # Requests that did not lock are either done or held by another
-            # worker. Check them concurrently too, so a range of done requests
-            # (e.g. after a takeover) is not read one round trip at a time.
-            # A failed check is raised at its own line, as in the serial path,
-            # so the locked requests before it are still yielded first.
-            unlocked = [
-                line_no for (line_no, _), locked in zip(pending, locks) if not locked
-            ]
-            done_by_line: Dict[int, Union[bool, BaseException]] = {}
-            if len(pending) == 1:
-                # One request per batch keeps the serial path's call order.
-                if unlocked:
-                    done_by_line[unlocked[0]] = await is_request_done(
-                        self._get_request_meta_output_key(job, unlocked[0])
-                    )
-            elif unlocked:
-                done_flags = await asyncio.gather(
-                    *(
-                        is_request_done(self._get_request_meta_output_key(job, line_no))
-                        for line_no in unlocked
-                    ),
-                    return_exceptions=True,
-                )
-                done_by_line = dict(zip(unlocked, done_flags))
-            for (line_no, line), locked in zip(pending, locks):
-                if locked:
+            # Resolve each lock and its optional done check together. Await in
+            # input order so a slow check or error cannot hold up earlier rows.
+            tasks = (
+                deque(asyncio.create_task(resolve(i)) for i, _ in pending)
+                if len(pending) > 1
+                else deque()
+            )
+            try:
+                for line_no, line in pending:
+                    state = await tasks.popleft() if tasks else await resolve(line_no)
+                    if state == "done":
+                        done += 1
+                        continue
+                    if state == "held":
+                        logger.debug(
+                            "Skipping already locked request in the job",
+                            job_id=job.job_id,
+                            line_no=line_no,
+                        )  # type:ignore[call-arg]
+                        continue
                     request_data = JSON_PROFILER.profile(
                         "batch.input.json_loads",
                         json.loads,
@@ -318,14 +300,12 @@ class BatchStorageAdapter:
                         line_no=line_no,
                     )  # type:ignore[call-arg]
                     yield request_data
-                elif _raise_if_error(done_by_line[line_no]):
-                    done += 1
-                else:
-                    logger.debug(
-                        "Skipping already locked request in the job",
-                        job_id=job.job_id,
-                        line_no=line_no,
-                    )  # type:ignore[call-arg]
+            finally:
+                # A consumer can close the iterator at any yield.
+                if tasks:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _iter_input_requests(
         self, job: BatchJob, start_index: int, batch_size: int

@@ -390,6 +390,97 @@ async def test_read_job_next_input_data_prefetch_keeps_per_line_semantics(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("slow,check_done", [(31, False), (31, True), (0, False)])
+async def test_read_job_next_input_data_yields_only_ready_prefix(
+    mock_storage, monkeypatch, slow, check_done
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=32)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(["{}"] * 32)
+    slow_key = adapter._get_request_meta_output_key(job, slow)
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def lock(key, expiration_seconds):
+        if key == slow_key:
+            if check_done:
+                return False
+            blocked.set()
+            await release.wait()
+        return True
+
+    async def done(key):
+        assert key == slow_key
+        blocked.set()
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", 32)
+    monkeypatch.setattr(adapter_module, "is_request_locking_supported", lambda: True)
+    monkeypatch.setattr(adapter_module, "lock_request", lock)
+    monkeypatch.setattr(adapter_module, "is_request_done", done)
+    yielded = []
+    prefix_ready = asyncio.Event()
+
+    async def consume():
+        async for row in adapter.read_job_next_input_data(job, 0):
+            yielded.append(row["_request_index"])
+            if len(yielded) == slow:
+                prefix_ready.set()
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(blocked.wait(), 2)
+        if slow:
+            await asyncio.wait_for(prefix_ready.wait(), 2)
+        assert yielded == list(range(slow))
+    finally:
+        release.set()
+        await asyncio.wait_for(consumer, 2)
+
+    assert yielded == [i for i in range(32) if not (check_done and i == slow)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_read_job_next_input_data_drains_prefetch_on_exit(
+    mock_storage, monkeypatch, cancel
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=3)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(["{}"] * 3)
+    started = asyncio.Event()
+    pending = set()
+
+    async def lock(key, expiration_seconds):
+        if key == adapter._get_request_meta_output_key(job, 0):
+            return True
+        pending.add(key)
+        if len(pending) == 2:
+            started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            pending.remove(key)
+
+    monkeypatch.setattr(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", 3)
+    monkeypatch.setattr(adapter_module, "is_request_locking_supported", lambda: True)
+    monkeypatch.setattr(adapter_module, "lock_request", lock)
+    rows = adapter.read_job_next_input_data(job, 0)
+    assert (await asyncio.wait_for(anext(rows), 2))["_request_index"] == 0
+    await asyncio.wait_for(started.wait(), 2)
+    if cancel:
+        next_row = asyncio.create_task(anext(rows))
+        await asyncio.sleep(0)
+        next_row.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await next_row
+    else:
+        await rows.aclose()
+    assert not pending
+
+
+@pytest.mark.asyncio
 async def test_read_job_next_input_data_prefetch_overlaps_lock_round_trips(
     mock_storage,
 ):

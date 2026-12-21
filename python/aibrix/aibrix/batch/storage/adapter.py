@@ -19,6 +19,8 @@ import math
 import time
 import uuid
 from collections import deque
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Tuple, cast
 
@@ -49,6 +51,8 @@ from aibrix.storage.concurrency import gather_bounded
 
 logger = init_logger(__name__)
 JSON_PROFILER = JsonProfiler(purpose="batch_json")
+
+_RequestLockState = Literal["locked", "done", "held"]
 
 BATCH_FINALIZE_TELEMETRY_EVENT = "Batch finalize telemetry summary"
 UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE = (
@@ -260,23 +264,45 @@ class BatchStorageAdapter:
                 job_id=job.job_id,
             )  # type:ignore[call-arg]
 
-        async def resolve(line_no: int) -> Literal["locked", "done", "held"]:
+        async def resolve(line_no: int) -> _RequestLockState:
             if await self._try_lock_request(job, line_no, locking_supported):
                 return "locked"
             return "done" if await self.is_request_done(job, line_no) else "held"
 
         prefetch = max(1, envs.BATCH_INPUT_LOCK_PREFETCH) if locking_supported else 1
-        async for pending in self._iter_input_requests(job, start_index, prefetch):
-            # Resolve each lock and its optional done check together. Await in
-            # input order so a slow check or error cannot hold up earlier rows.
-            tasks = (
-                deque(asyncio.create_task(resolve(i)) for i, _ in pending)
-                if len(pending) > 1
-                else deque()
-            )
+        ttl = self._request_lock_timeout_seconds(job) if prefetch > 1 else 0
+        pending: deque[
+            tuple[int, str, asyncio.Task[_RequestLockState] | None, float]
+        ] = deque()
+        async with aclosing(self._iter_input_requests(job, start_index)) as requests:
             try:
-                for line_no, line in pending:
-                    state = await tasks.popleft() if tasks else await resolve(line_no)
+                while True:
+                    # Refill only when the consumer advances. A completed task
+                    # occupies its slot until we reach it in input order.
+                    while len(pending) < prefetch:
+                        row = await anext(requests, None)
+                        if row is None:
+                            break
+                        line_no, line = row
+                        task = (
+                            asyncio.create_task(resolve(line_no))
+                            if prefetch > 1
+                            else None
+                        )
+                        pending.append((line_no, line, task, time.monotonic() + ttl))
+                    if not pending:
+                        break
+
+                    line_no, line, task, deadline = pending.popleft()
+                    state = await task if task is not None else await resolve(line_no)
+                    # A stalled consumer can outlive a prefetched lock. Use the
+                    # same NX check again in case another worker took over.
+                    if (
+                        task is not None
+                        and state == "locked"
+                        and time.monotonic() >= deadline
+                    ):
+                        state = await resolve(line_no)
                     if state == "done":
                         done += 1
                         continue
@@ -301,34 +327,28 @@ class BatchStorageAdapter:
                     )  # type:ignore[call-arg]
                     yield request_data
             finally:
-                # A consumer can close the iterator at any yield.
+                tasks = [task for _, _, task, _ in pending if task is not None]
                 if tasks:
-                    for task in tasks:
-                        task.cancel()
+                    for remaining in tasks:
+                        remaining.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _iter_input_requests(
-        self, job: BatchJob, start_index: int, batch_size: int
-    ) -> AsyncIterator[List[Tuple[int, str]]]:
-        """Yield (request index, line) pairs from start_index in batches.
+        self, job: BatchJob, start_index: int
+    ) -> AsyncGenerator[Tuple[int, str], None]:
+        """Yield (request index, line) pairs from start_index.
 
         Request indices count non-blank lines, as input validation does, so
         read from the first line and skip the requests before start_index.
         """
         idx = 0
-        pending: List[Tuple[int, str]] = []
         async for line in self.storage.readline_iter(job.spec.input_file_id):
             line = line.strip()
             if len(line) == 0:
                 continue
             if idx >= start_index:
-                pending.append((idx, line))
-                if len(pending) >= batch_size:
-                    yield pending
-                    pending = []
+                yield idx, line
             idx += 1
-        if pending:
-            yield pending
 
     async def _try_lock_request(
         self, job: BatchJob, line_no: int, locking_supported: bool

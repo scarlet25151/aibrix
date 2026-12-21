@@ -395,13 +395,19 @@ async def test_read_job_next_input_data_yields_only_ready_prefix(
     mock_storage, monkeypatch, slow, check_done
 ):
     adapter = BatchStorageAdapter(mock_storage)
-    job = create_test_batch_job(total=32)
-    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(["{}"] * 32)
+    job = create_test_batch_job(total=64)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(["{}"] * 64)
     slow_key = adapter._get_request_meta_output_key(job, slow)
+    refill_key = adapter._get_request_meta_output_key(job, 32)
+    refilled = asyncio.Event()
+    started = []
     blocked = asyncio.Event()
     release = asyncio.Event()
 
     async def lock(key, expiration_seconds):
+        started.append(key)
+        if key == refill_key:
+            refilled.set()
         if key == slow_key:
             if check_done:
                 return False
@@ -433,12 +439,15 @@ async def test_read_job_next_input_data_yields_only_ready_prefix(
         await asyncio.wait_for(blocked.wait(), 2)
         if slow:
             await asyncio.wait_for(prefix_ready.wait(), 2)
+            await asyncio.wait_for(refilled.wait(), 2)
         assert yielded == list(range(slow))
+        # Both unresolved locks and ready rows count towards the window.
+        assert len(started) - len(yielded) <= 32
     finally:
         release.set()
         await asyncio.wait_for(consumer, 2)
 
-    assert yielded == [i for i in range(32) if not (check_done and i == slow)]
+    assert yielded == [i for i in range(64) if not (check_done and i == slow)]
 
 
 @pytest.mark.asyncio
@@ -478,6 +487,43 @@ async def test_read_job_next_input_data_drains_prefetch_on_exit(
     else:
         await rows.aclose()
     assert not pending
+
+
+@pytest.mark.asyncio
+async def test_read_job_next_input_data_stalled_consumer_and_takeover(
+    mock_storage, monkeypatch
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=6)
+    job.spec.aibrix = AibrixMetadata(client=ClientConfig(request_timeout_seconds=10))
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(["{}"] * 6)
+    locks = _FakeRequestLocks(adapter, job)
+    now = 0.0
+    monkeypatch.setattr(adapter_module, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", 3)
+    monkeypatch.setattr(adapter_module, "is_request_locking_supported", lambda: True)
+    monkeypatch.setattr(adapter_module, "lock_request", locks.lock_request)
+    monkeypatch.setattr(adapter_module, "is_request_done", locks.is_request_done)
+
+    rows = adapter.read_job_next_input_data(job, 0)
+    assert (await anext(rows))["_request_index"] == 0
+    await asyncio.sleep(0)
+    assert locks.lock_calls == [0, 1, 2]
+    assert (await anext(rows))["_request_index"] == 1
+    await asyncio.sleep(0)
+    assert locks.lock_calls == [0, 1, 2, 3]
+
+    # During the stall both prefetched locks expire. Another worker
+    # completes row 2, while row 3 is free to acquire again.
+    now += 11
+    locks.done.add(2)
+    locks.held.remove(3)
+    assert [(r["_request_index"], r["_done"]) async for r in rows] == [
+        (3, 1),
+        (4, 1),
+        (5, 1),
+    ]
+    assert locks.lock_calls.count(3) == 2
 
 
 @pytest.mark.asyncio
